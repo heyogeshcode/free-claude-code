@@ -207,6 +207,11 @@ async def probe_health():
     return _probe_response("GET, HEAD, OPTIONS")
 
 
+@router.api_route("/api/hello", methods=["GET", "HEAD", "OPTIONS"])
+async def api_hello():
+    return Response(content="hello", media_type="text/plain")
+
+
 @router.get(
     "/v1/models",
     response_model=ModelsListResponse,

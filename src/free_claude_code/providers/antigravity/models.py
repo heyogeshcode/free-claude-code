@@ -21,6 +21,11 @@ MODEL_GENERATION_DEFAULTS: dict[str, dict[str, object]] = {
         "topP": 0.95,
         "topK": 64,
     },
+    "gemini-3.1-pro-high": {
+        "temperature": 1.0,
+        "topP": 0.95,
+        "topK": 64,
+    },
     "claude-sonnet-4-6": {
         "temperature": 1.0,
     },
@@ -28,6 +33,71 @@ MODEL_GENERATION_DEFAULTS: dict[str, dict[str, object]] = {
         "temperature": 1.0,
     },
 }
+
+MODEL_OUTPUT_CEILINGS: dict[str, int] = {
+    # Gemini models
+    "gemini-3.8-flash": 65_536,
+    "gemini-3.8-flash-tiered": 65_536,
+    "gemini-3.7-flash": 65_536,
+    "gemini-3.7-flash-tiered": 65_536,
+    "gemini-3.6-flash-high": 65_536,
+    "gemini-3.6-flash-tiered": 65_536,
+    "gemini-3.1-pro": 65_536,
+    "gemini-3.1-pro-high": 65_536,
+    "gemini-3-flash": 65_536,
+    "gemini-2.5-pro": 65_536,
+    "gemini-2.5-flash": 65_536,
+    "gemini-2.5-flash-lite": 65_536,
+    # Claude models on Antigravity
+    "claude-sonnet-4-6": 64_000,
+    "claude-opus-4-6-thinking": 64_000,
+    "claude-3-7-sonnet": 64_000,
+    "claude-3-5-sonnet": 8_192,
+    "claude-3-opus": 4_096,
+    "claude-3-5-haiku": 8_192,
+    "claude-3-haiku": 4_096,
+    "gpt-oss-120b-medium": 16_384,
+}
+
+
+def get_model_output_ceiling(model_id: str) -> int:
+    """Return maximum physical output tokens for a given model ID."""
+    clean = model_id.lower()
+    if clean.startswith("antigravity/"):
+        clean = clean[len("antigravity/") :]
+    if clean in MODEL_OUTPUT_CEILINGS:
+        return MODEL_OUTPUT_CEILINGS[clean]
+    for key, val in MODEL_OUTPUT_CEILINGS.items():
+        if key in clean:
+            return val
+    if "gemini" in clean:
+        return 65_536
+    if "claude" in clean or "sonnet" in clean or "opus" in clean:
+        return 64_000
+    return 64_000
+
+
+def is_claude_model(model_name: str) -> bool:
+    """Return True if model is an Anthropic Claude family model."""
+    clean = model_name.lower()
+    if clean.startswith("antigravity/"):
+        clean = clean[len("antigravity/") :]
+    return (
+        clean.startswith("claude")
+        or "sonnet" in clean
+        or "opus" in clean
+    )
+
+
+def model_supports_thinking(model_name: str) -> bool:
+    """Return True if model supports native thinking / reasoning tokens."""
+    clean = model_name.lower()
+    if clean.startswith("antigravity/"):
+        clean = clean[len("antigravity/") :]
+    if "gpt-oss" in clean or "oss" in clean:
+        return False
+    return True
+
 
 DEFAULT_MODELS_HOSTS = (
     "daily-cloudcode-pa.googleapis.com",

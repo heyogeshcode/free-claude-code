@@ -211,3 +211,16 @@ def test_stop_cli_fallback_to_manager(client):
     assert response.status_code == 200
     assert response.json()["source"] == "cli_manager"
     session_control.stop_all.assert_awaited_once()
+
+
+def test_api_hello_connectivity_check(client):
+    head_resp = client.head("/api/hello")
+    assert head_resp.status_code == 200
+
+    get_resp = client.get("/api/hello")
+    assert get_resp.status_code == 200
+    assert get_resp.text == "hello"
+
+    options_resp = client.options("/api/hello")
+    assert options_resp.status_code == 200
+

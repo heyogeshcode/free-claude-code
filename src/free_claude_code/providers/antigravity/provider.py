@@ -318,7 +318,16 @@ class AntigravityProvider(BaseProvider):
                     url = f"https://{host}/v1internal:streamGenerateContent?alt=sse"
                     try:
                         req = self._client.build_request(
-                            "POST", url, json=payload, headers=headers
+                            "POST",
+                            url,
+                            json=payload,
+                            headers=headers,
+                            timeout=httpx.Timeout(
+                                max(300.0, self._config.http_read_timeout),
+                                connect=self._config.http_connect_timeout,
+                                write=self._config.http_write_timeout,
+                                pool=60.0,
+                            ),
                         )
                         res = await self._client.send(req, stream=True)
                         if res.status_code == 404:
@@ -383,21 +392,81 @@ class AntigravityProvider(BaseProvider):
                     msg = err_body.decode("utf-8", errors="replace")
                     
                     if response.status_code == 400:
+                        err_msg = ""
                         try:
                             err_json = json.loads(msg)
                             err_msg = err_json.get("error", {}).get("message", "")
-                            if "thoughtSignature" in err_msg or "signature mismatch" in err_msg.lower():
-                                logger.warning("Antigravity signature mismatch detected: {}", err_msg)
-                                match = re.search(r"tool[ _]call['\s]+([a-zA-Z0-9_-]+)", err_msg)
-                                if match:
-                                    call_id = match.group(1)
-                                    logger.warning("Clearing signature cache for tool call: {}", call_id)
-                                    self._signature_cache.delete(call_id)
-                                else:
-                                    logger.warning("Clearing entire signature cache due to unparseable tool call ID")
-                                    self._signature_cache._cache.clear()
                         except Exception as e:
-                            logger.debug("Failed to parse 400 error body for signature mismatch: {}", e)
+                            logger.debug("Failed to parse 400 error body as json: {}", e)
+                            err_msg = msg
+
+                        err_msg_lower = err_msg.lower()
+
+                        # 1. Signature mismatch self-healing
+                        if "thoughtsignature" in err_msg_lower or "signature mismatch" in err_msg_lower:
+                            logger.warning("Antigravity signature mismatch detected: {}", err_msg)
+                            match = re.search(r"tool[ _]call['\s]+([a-zA-Z0-9_-]+)", err_msg)
+                            if match:
+                                call_id = match.group(1)
+                                logger.warning("Clearing signature cache for tool call: {}", call_id)
+                                self._signature_cache.delete(call_id)
+                            else:
+                                logger.warning("Clearing entire signature cache due to unparseable tool call ID")
+                                self._signature_cache._cache.clear()
+                            if execution.can_attempt:
+                                await scope.aclose(active_error=None)
+                                scope = None
+                                continue
+
+                        # 2. Thinking budget mismatch self-healing
+                        if "max_tokens must be greater than thinking.budget_tokens" in err_msg_lower or (
+                            "max_tokens" in err_msg_lower and "budget_tokens" in err_msg_lower
+                        ):
+                            logger.warning(
+                                "Antigravity budget mismatch detected: {}. Self-healing max_tokens and budget...",
+                                err_msg,
+                            )
+                            cur_max = getattr(request, "max_tokens", None) or 4096
+                            cur_budget = 4096
+                            if request.thinking:
+                                t_b = (
+                                    request.thinking.get("budget_tokens")
+                                    if isinstance(request.thinking, dict)
+                                    else getattr(request.thinking, "budget_tokens", None)
+                                )
+                                if isinstance(t_b, int) and t_b > 0:
+                                    cur_budget = t_b
+                            request.max_tokens = max(cur_max, cur_budget + 4096)
+                            if execution.can_attempt:
+                                await scope.aclose(active_error=None)
+                                scope = None
+                                continue
+
+                        # 3. Parameter conflict self-healing (temperature, top_p, top_k with thinking)
+                        if any(param in err_msg_lower for param in ("temperature", "top_p", "top_k")):
+                            logger.warning(
+                                "Antigravity parameter conflict detected: {}. Normalizing parameters...",
+                                err_msg,
+                            )
+                            request.temperature = 1.0
+                            request.top_p = None
+                            request.top_k = None
+                            if execution.can_attempt:
+                                await scope.aclose(active_error=None)
+                                scope = None
+                                continue
+
+                        # 4. Unsupported thinkingConfig field self-healing
+                        if "thinkingconfig" in err_msg_lower or "unsupported field" in err_msg_lower:
+                            logger.warning(
+                                "Antigravity thinkingConfig unsupported: {}. Retrying without thinking...",
+                                err_msg,
+                            )
+                            request.thinking = None
+                            if execution.can_attempt:
+                                await scope.aclose(active_error=None)
+                                scope = None
+                                continue
 
                     msg_trunc = msg[:300]
                     raise ExecutionFailure(
@@ -450,8 +519,8 @@ class AntigravityProvider(BaseProvider):
                                     except Exception as e:
                                         logger.debug("Skipping malformed SSE line: {}", e)
                         except asyncio.TimeoutError:
-                            if is_thinking:
-                                yield ": heartbeat\n\n"
+                            # Keep SSE connection alive for Claude Code CLI and Desktop during reasoning
+                            yield ": keep-alive\n\n"
                 finally:
                     reader_task.cancel()
 

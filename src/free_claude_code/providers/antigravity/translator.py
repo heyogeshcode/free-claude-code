@@ -9,7 +9,12 @@ from loguru import logger
 from free_claude_code.core.anthropic.models import MessagesRequest
 from free_claude_code.core.anthropic.streaming.emitter import format_sse_event
 
-from .models import resolve_backend_model
+from .models import (
+    get_model_output_ceiling,
+    is_claude_model,
+    model_supports_thinking,
+    resolve_backend_model,
+)
 
 
 def translate_messages_request(
@@ -97,24 +102,81 @@ def translate_messages_request(
         ):
             thinking_enabled = True
 
-    if thinking_enabled:
-        default_budget = min(32_768, request.max_tokens) if request.max_tokens else 32_768
-        effective_budget = budget if budget is not None else default_budget
-        gen_config["thinkingConfig"] = {"thinkingBudget": effective_budget}
+    supports_thinking = model_supports_thinking(backend_model)
+    ceiling = get_model_output_ceiling(backend_model)
 
-        if backend_model.startswith("gemini"):
+    if thinking_enabled and supports_thinking:
+        if is_claude_model(backend_model):
+            # Upstream Anthropic rules for Claude models on Antigravity:
+            # 1. max_tokens must be strictly greater than thinking.budget_tokens.
+            # 2. budget_tokens must be at least 1024.
+            # 3. max_tokens cannot exceed physical ceiling (64,000 for Sonnet 4.6 / Opus 4.6).
+            # 4. Temperature must be 1.0 (or omitted); top_p and top_k are forbidden with thinking.
+            min_budget = 1024
+            min_headroom = 1024
+            default_headroom = 4096
+
+            if budget is not None:
+                effective_budget = max(min_budget, budget)
+                if effective_budget > ceiling - min_headroom:
+                    effective_budget = max(min_budget, ceiling - min_headroom)
+
+                # Ensure maxOutputTokens provides ample headroom above budget
+                if request.max_tokens is not None:
+                    effective_max = max(request.max_tokens, effective_budget + default_headroom)
+                else:
+                    effective_max = effective_budget + default_headroom
+
+                effective_max = min(ceiling, effective_max)
+                if effective_max <= effective_budget:
+                    effective_max = min(ceiling, effective_budget + min_headroom)
+                    if effective_max <= effective_budget:
+                        effective_budget = max(min_budget, effective_max - min_headroom)
+            else:
+                # Adaptive thinking or unspecified budget
+                req_max = request.max_tokens or 4096
+                if req_max > 2048:
+                    effective_budget = min(32_768, max(min_budget, req_max))
+                    effective_max = min(ceiling, effective_budget + default_headroom)
+                    if effective_max <= effective_budget:
+                        effective_budget = max(min_budget, effective_max - min_headroom)
+                else:
+                    effective_budget = min_budget
+                    effective_max = min(ceiling, effective_budget + default_headroom)
+
+            gen_config["thinkingConfig"] = {"thinkingBudget": effective_budget}
+            gen_config["maxOutputTokens"] = effective_max
+
+            # Claude models require temperature=1.0 and strictly forbid topP/topK with thinking
+            gen_config["temperature"] = 1.0
+            gen_config.pop("topP", None)
+            gen_config.pop("topK", None)
+
+        elif backend_model.startswith("gemini"):
+            default_budget = min(32_768, request.max_tokens) if request.max_tokens else 32_768
+            effective_budget = budget if budget is not None else default_budget
+            gen_config["thinkingConfig"] = {"thinkingBudget": effective_budget}
+
             # Gemini budget splitting: maxOutputTokens represents response output capacity
             if request.max_tokens:
                 if request.max_tokens > effective_budget:
                     gen_config["maxOutputTokens"] = max(1024, request.max_tokens - effective_budget)
                 else:
                     gen_config["maxOutputTokens"] = max(1024, request.max_tokens)
+            else:
+                gen_config["maxOutputTokens"] = 8192
+
+            # Gemini thinking performs best with temperature=1.0
+            gen_config["temperature"] = 1.0
         else:
-            # Claude models on Antigravity: forward max_tokens natively
-            if request.max_tokens:
-                gen_config["maxOutputTokens"] = request.max_tokens
-    elif request.max_tokens:
-        gen_config["maxOutputTokens"] = request.max_tokens
+            effective_budget = budget if budget is not None else 4096
+            gen_config["thinkingConfig"] = {"thinkingBudget": effective_budget}
+            req_max = request.max_tokens or (effective_budget + 4096)
+            gen_config["maxOutputTokens"] = min(ceiling, max(req_max, effective_budget + 1024))
+    else:
+        # Thinking disabled or unsupported
+        if request.max_tokens:
+            gen_config["maxOutputTokens"] = min(ceiling, request.max_tokens)
 
     # Response format / JSON mode
     rf = getattr(request, "response_format", None)
@@ -149,6 +211,13 @@ def translate_messages_request(
     for key, default_value in model_defaults.items():
         if key not in gen_config:
             gen_config[key] = default_value
+
+    # If thinking is enabled on Claude, strictly enforce parameter sanitization
+    if thinking_enabled and supports_thinking and is_claude_model(backend_model):
+        gen_config["temperature"] = 1.0
+        gen_config.pop("topP", None)
+        gen_config.pop("topK", None)
+
 
     if gen_config:
         req_payload["generationConfig"] = gen_config

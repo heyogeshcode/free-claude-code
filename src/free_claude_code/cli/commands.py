@@ -177,6 +177,7 @@ class ServerSupervisor:
                 uvicorn.config.LOGGING_CONFIG if self._console_logging else None
             ),
             timeout_graceful_shutdown=SERVER_GRACEFUL_SHUTDOWN_SECONDS,
+            timeout_keep_alive=300,
         )
         server = RuntimeServer(config, begin_shutdown=asgi_app.runtime.begin_shutdown)
         with self._lock:
